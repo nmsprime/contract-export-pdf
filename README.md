@@ -86,7 +86,7 @@ Without `--type` / `--no-hw-support`, all sections stay and tags stay visible.
 | `--out FILE` | Output PDF (default: `./<root-title>_merged.pdf`) |
 | `--keep-parts` | Also keep the individual page PDFs |
 | `--no-page-counter` | Do not stamp `Seite n von N` (`Page n of N` with `--lang en`). Numbering is on by default |
-| `--keep-links` | Keep hyperlinks. By default HTML anchors become plain text and PDF link annotations are removed |
+| `--keep-links` | Keep hyperlinks. By default HTML anchors become plain text and PDF link annotations are removed. A link to another exported page becomes `Anlage EULA german (Seite 12)` (`Annex … (page 12)` with `--lang en`). Links on the Leistungsschein are not prefixed, and an existing Anlage/Annex is not repeated |
 | `-h` / `--help` | Show usage |
 
 ### Non-public spaces

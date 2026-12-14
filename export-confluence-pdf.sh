@@ -33,7 +33,11 @@
 #   ./export-confluence-pdf.sh --no-hw-support
 #
 # By default the merged PDF is numbered ("Seite n von N", or "Page n of N"
-# with --lang en) and hyperlinks are removed. Turn either off:
+# with --lang en) and hyperlinks are removed. A removed link to another
+# exported page becomes "Anlage EULA german (Seite 12)" (English: "Annex … (page 12)").
+# Links on the Leistungsschein keep their own wording plus the page number.
+# An existing "Anlage"/"Annex" in front of the link is not repeated.
+# Turn either off:
 #   ./export-confluence-pdf.sh --no-page-counter
 #   ./export-confluence-pdf.sh --keep-links
 #   ./export-confluence-pdf.sh --no-page-counter --keep-links
@@ -371,7 +375,7 @@ export_page_pdf() {
   local tree_page_id="$1"
   local page_id="$1"
   local index="$2"
-  local meta_json_file out_pdf resolved
+  local meta_json_file out_pdf resolved source_html=""
 
   meta_json_file="${WORKDIR}/meta.${tree_page_id}.json"
   api_get "/rest/api/content/${tree_page_id}?expand=body.storage,body.view,children.attachment" \
@@ -891,6 +895,8 @@ PY
   esac
 
   if [[ "${STRATEGY}" == "html" ]]; then
+    source_html="${WORKDIR}/source.${tree_page_id}.html"
+    cp -a "${PAYLOAD}" "${source_html}"
     # Prefix site-absolute paths (/wiki/..., /download/...) so Chrome can load assets.
     local site_origin
     site_origin="$(python3 - "$BASE_URL" <<'PY'
@@ -916,8 +922,7 @@ if strip_links:
     html = re.sub(r"(?is)</?a\b[^>]*>", "", html)
 path.write_text(html, encoding="utf-8")
 PY
-    "${CHROME_BIN}" --headless --disable-gpu --no-pdf-header-footer \
-      --print-to-pdf="${out_pdf}" "file://${PAYLOAD}" >/dev/null 2>&1
+    html_to_pdf "${PAYLOAD}" "${out_pdf}"
   fi
 
   if ! is_pdf "${out_pdf}"; then
@@ -925,10 +930,217 @@ PY
     exit 1
   fi
   echo "${out_pdf}" >> "${WORKDIR}/pdf_list.txt"
+  python3 - "${WORKDIR}/manifest.jsonl" "${out_pdf}" "${tree_page_id}" "${page_id}" "${TITLE}" "${STRATEGY}" "${source_html}" <<'PY'
+import json
+import sys
+
+path, pdf, tree_id, page_id, title, strategy, source_html = sys.argv[1:]
+record = {
+    "pdf": pdf,
+    "tree_id": tree_id,
+    "page_id": page_id,
+    "title": title,
+    "strategy": strategy,
+    "source_html": source_html,
+}
+with open(path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+PY
+}
+
+html_to_pdf() {
+  local html="$1"
+  local pdf="$2"
+  "${CHROME_BIN}" --headless --disable-gpu --no-pdf-header-footer \
+    --print-to-pdf="${pdf}" "file://${html}" >/dev/null 2>&1
+}
+
+# After the part PDFs exist, replace in-export links with
+# "Anlage <title>, Seite <n>" and render the HTML parts again so the
+# citation uses the merged page number.
+apply_anlage_references() {
+  local site_origin round index_file used_file render_list
+  site_origin="$(python3 - "$BASE_URL" <<'PY'
+from urllib.parse import urlsplit
+import sys
+parts = urlsplit(sys.argv[1])
+print(f"{parts.scheme}://{parts.netloc}")
+PY
+)"
+  index_file="${WORKDIR}/page-index.json"
+  used_file="${WORKDIR}/page-index.used.json"
+  render_list="${WORKDIR}/anlage-render.txt"
+  rm -f "${used_file}"
+
+  for round in 1 2 3; do
+    python3 - "${WORKDIR}/manifest.jsonl" "${index_file}" <<'PY'
+import json
+import sys
+
+import pikepdf
+
+manifest_path, index_path = sys.argv[1:]
+records = []
+with open(manifest_path, encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if line:
+            records.append(json.loads(line))
+
+by_id = {}
+start = 1
+for record in records:
+    with pikepdf.open(record["pdf"]) as pdf:
+        count = len(pdf.pages)
+    entry = {"title": record["title"], "page": start}
+    by_id[str(record["tree_id"])] = entry
+    by_id[str(record["page_id"])] = entry
+    start += count
+
+with open(index_path, "w", encoding="utf-8") as handle:
+    json.dump(by_id, handle, ensure_ascii=False, sort_keys=True, indent=2)
+    handle.write("\n")
+PY
+
+    if [[ -f "${used_file}" ]] && cmp -s "${used_file}" "${index_file}"; then
+      break
+    fi
+    cp "${index_file}" "${used_file}"
+    echo "Internal links → Anlage references (layout pass ${round})"
+
+    python3 - "${WORKDIR}/manifest.jsonl" "${index_file}" "${CONTRACT_LANG}" "${site_origin}" "${render_list}" <<'PY'
+import json
+import re
+import sys
+from html import escape, unescape
+from pathlib import Path
+
+manifest_path, index_path, lang, origin, render_list = sys.argv[1:]
+origin = origin.rstrip("/")
+by_id = json.loads(Path(index_path).read_text(encoding="utf-8"))
+anchor_re = re.compile(r"(?is)<a\b([^>]*)>(.*?)</a>")
+href_re = re.compile(r"""(?i)\bhref\s*=\s*(['"])(.*?)\1""")
+page_id_re = re.compile(r"/pages/(\d+)")
+resource_id_re = re.compile(r"""(?i)\bdata-linked-resource-id\s*=\s*(['"])(\d+)\1""")
+
+
+def visible_text(fragment: str) -> str:
+    text = re.sub(r"(?is)<[^>]+>", " ", fragment)
+    text = unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def is_leistungsschein(title: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "", title.casefold())
+    return normalized.startswith("leistungsschein") or normalized.startswith("serviceagreement")
+
+
+def starts_with_anlage(text: str) -> bool:
+    return bool(re.match(r"(?i)(?:anlage|annex)\b", text))
+
+
+def ends_with_anlage(text: str) -> bool:
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    last = re.sub(r"^[\W_]+|[\W_]+$", "", stripped.split()[-1], flags=re.UNICODE)
+    return last.casefold() in {"anlage", "annex"}
+
+
+def citation(title: str, page: int, inner_text: str, prefix: bool) -> str:
+    if lang == "en":
+        page_bit = f" (page {page})"
+        word = "Annex"
+    else:
+        page_bit = f" (Seite {page})"
+        word = "Anlage"
+    if starts_with_anlage(inner_text):
+        body = inner_text
+    elif prefix:
+        body = f"{word} {title}"
+    else:
+        body = inner_text or title
+    return f"{body}{page_bit}"
+
+
+def target_page_id(attrs: str) -> str:
+    href_m = href_re.search(attrs)
+    href = unescape(href_m.group(2)) if href_m else ""
+    page_m = page_id_re.search(href)
+    if page_m:
+        return page_m.group(1)
+    resource_m = resource_id_re.search(attrs)
+    if resource_m:
+        return resource_m.group(2)
+    return ""
+
+
+def rewrite_html(html: str, source_title: str) -> str:
+    on_leistungsschein = is_leistungsschein(source_title)
+
+    def replace_anchor(match: re.Match) -> str:
+        attrs, inner = match.group(1), match.group(2)
+        page_id = target_page_id(attrs)
+        entry = by_id.get(page_id)
+        if not entry:
+            return inner
+        inner_text = visible_text(inner)
+        before = visible_text(html[: match.start()])
+        prefix = not (
+            on_leistungsschein
+            or ends_with_anlage(before)
+            or starts_with_anlage(inner_text)
+        )
+        return escape(
+            citation(entry["title"], int(entry["page"]), inner_text, prefix)
+        )
+
+    html = anchor_re.sub(replace_anchor, html)
+    html = re.sub(
+        r"""(?i)(\b(?:href|src)=["'])/(?!/)""",
+        rf"""\1{origin}/""",
+        html,
+    )
+    return html
+
+
+lines = []
+with open(manifest_path, encoding="utf-8") as handle:
+    records = [json.loads(line) for line in handle if line.strip()]
+
+for record in records:
+    source = record.get("source_html") or ""
+    if record.get("strategy") != "html" or not source:
+        continue
+    source_path = Path(source)
+    if not source_path.is_file():
+        continue
+    render_path = source_path.with_name(f"render.{source_path.name}")
+    render_path.write_text(
+        rewrite_html(source_path.read_text(encoding="utf-8"), record.get("title") or ""),
+        encoding="utf-8",
+    )
+    lines.append(f"{record['pdf']}\t{render_path}")
+
+Path(render_list).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+PY
+
+    if [[ -s "${render_list}" ]]; then
+      while IFS=$'\t' read -r pdf_path html_path; do
+        [[ -n "${pdf_path}" && -n "${html_path}" ]] || continue
+        html_to_pdf "${html_path}" "${pdf_path}"
+        if ! is_pdf "${pdf_path}"; then
+          echo "Failed to rerender HTML part ${pdf_path}" >&2
+          exit 1
+        fi
+      done < "${render_list}"
+    fi
+  done
 }
 
 INDEX=1
 : > "${WORKDIR}/pdf_list.txt"
+: > "${WORKDIR}/manifest.jsonl"
 for id in "${PAGE_IDS[@]}"; do
   export_page_pdf "${id}" "${INDEX}"
   INDEX=$((INDEX + 1))
@@ -937,6 +1149,10 @@ done
 ROOT_TITLE="$(api_get "/rest/api/content/${PAGE_ID}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["title"])')"
 if [[ -z "${OUT_FILE}" ]]; then
   OUT_FILE="$(pwd)/$(slugify "${ROOT_TITLE}")_merged.pdf"
+fi
+
+if (( NO_LINKS )); then
+  apply_anlage_references
 fi
 
 mapfile -t PDFS < "${WORKDIR}/pdf_list.txt"
