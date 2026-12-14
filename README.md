@@ -15,7 +15,7 @@ English root: [English](https://nmsprime.atlassian.net/wiki/spaces/NMS/pages/853
 
 ## Dependencies
 
-`curl`, `python3`, `pdfunite` (poppler-utils), and Chrome/Chromium. LibreOffice is only needed to convert Word/ODT attachments.
+`curl`, `python3`, `pdfunite` (poppler-utils), Chrome/Chromium, and the Python package `pikepdf` (page numbers and link removal). LibreOffice is only needed to convert Word/ODT attachments. Pass `--no-page-counter --keep-links` if `pikepdf` is not installed.
 
 ## Usage
 
@@ -85,6 +85,8 @@ Without `--type` / `--no-hw-support`, all sections stay and tags stay visible.
 | `--base-url URL` | Wiki base (default `https://nmsprime.atlassian.net/wiki`) |
 | `--out FILE` | Output PDF (default: `./<root-title>_merged.pdf`) |
 | `--keep-parts` | Also keep the individual page PDFs |
+| `--no-page-counter` | Do not stamp `Seite n von N` (`Page n of N` with `--lang en`). Numbering is on by default |
+| `--keep-links` | Keep hyperlinks. By default HTML anchors become plain text and PDF link annotations are removed |
 | `-h` / `--help` | Show usage |
 
 ### Non-public spaces

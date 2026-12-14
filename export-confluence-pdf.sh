@@ -32,6 +32,12 @@
 #   ./export-confluence-pdf.sh --lang en --type cloud
 #   ./export-confluence-pdf.sh --no-hw-support
 #
+# By default the merged PDF is numbered ("Seite n von N", or "Page n of N"
+# with --lang en) and hyperlinks are removed. Turn either off:
+#   ./export-confluence-pdf.sh --no-page-counter
+#   ./export-confluence-pdf.sh --keep-links
+#   ./export-confluence-pdf.sh --no-page-counter --keep-links
+#
 # Optional auth for non-public spaces:
 #   export CONFLUENCE_EMAIL=you@example.com
 #   export CONFLUENCE_API_TOKEN=...
@@ -49,10 +55,12 @@ CHROME_BIN=""
 CONTRACT_TYPE=""
 CONTRACT_LANG="de"
 NO_HW_SUPPORT=0
+PAGE_COUNTER=1
+NO_LINKS=1
 declare -A PAGE_REPLACEMENTS=()
 
 usage() {
-  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR>1 && /^[^#]/ {exit} NR>1 {sub(/^# ?/, ""); print}' "$0"
   exit "${1:-0}"
 }
 
@@ -123,6 +131,22 @@ while [[ $# -gt 0 ]]; do
       NO_HW_SUPPORT=1
       shift
       ;;
+    --page-counter)
+      PAGE_COUNTER=1
+      shift
+      ;;
+    --no-page-counter)
+      PAGE_COUNTER=0
+      shift
+      ;;
+    --no-links)
+      NO_LINKS=1
+      shift
+      ;;
+    --keep-links)
+      NO_LINKS=0
+      shift
+      ;;
     --leistungsschein)
       PAGE_REPLACEMENTS[leistungsschein]="$(parse_page_ref "${2:?}")"
       shift 2
@@ -160,6 +184,13 @@ for candidate in google-chrome chromium-browser chromium google-chrome-stable; d
   fi
 done
 [[ -n "$CHROME_BIN" ]] || { echo "Missing Chrome/Chromium for HTML→PDF" >&2; exit 1; }
+
+if (( PAGE_COUNTER || NO_LINKS )); then
+  python3 -c 'import pikepdf' >/dev/null 2>&1 || {
+    echo "Missing Python package pikepdf (needed for the page counter and link removal; pass --no-page-counter --keep-links to skip)" >&2
+    exit 1
+  }
+fi
 
 SOFFICE=""
 if command -v soffice >/dev/null; then
@@ -869,17 +900,20 @@ parts = urlsplit(sys.argv[1])
 print(f"{parts.scheme}://{parts.netloc}")
 PY
 )"
-    python3 - "${PAYLOAD}" "${site_origin}" <<'PY'
+    python3 - "${PAYLOAD}" "${site_origin}" "${NO_LINKS}" <<'PY'
 from pathlib import Path
 import re, sys
 path = Path(sys.argv[1])
 origin = sys.argv[2].rstrip("/")
+strip_links = sys.argv[3] == "1"
 html = path.read_text(encoding="utf-8")
 html = re.sub(
     r'''(?i)(\b(?:href|src)=["'])/(?!/)''',
     rf'''\1{origin}/''',
     html,
 )
+if strip_links:
+    html = re.sub(r"(?is)</?a\b[^>]*>", "", html)
 path.write_text(html, encoding="utf-8")
 PY
     "${CHROME_BIN}" --headless --disable-gpu --no-pdf-header-footer \
@@ -908,6 +942,101 @@ fi
 mapfile -t PDFS < "${WORKDIR}/pdf_list.txt"
 echo "Merging ${#PDFS[@]} PDF(s) → ${OUT_FILE}"
 pdfunite "${PDFS[@]}" "${OUT_FILE}"
+
+if (( PAGE_COUNTER || NO_LINKS )); then
+  echo "Finishing merged PDF (page-counter=${PAGE_COUNTER}, no-links=${NO_LINKS})"
+  python3 - "${OUT_FILE}" "${PAGE_COUNTER}" "${NO_LINKS}" "${CONTRACT_LANG}" <<'PY'
+import os
+import sys
+
+import pikepdf
+
+out_path, page_counter, no_links, lang = sys.argv[1:]
+page_counter = page_counter == "1"
+no_links = no_links == "1"
+
+# Helvetica AFM widths / 1000 em, enough to center the footer label.
+HELVETICA = {
+    " ": 278,
+    "0": 556, "1": 556, "2": 556, "3": 556, "4": 556,
+    "5": 556, "6": 556, "7": 556, "8": 556, "9": 556,
+    "P": 667, "S": 667, "a": 556, "d": 556, "e": 556, "f": 278,
+    "g": 556, "i": 278, "n": 556, "o": 556, "t": 278, "v": 500,
+}
+
+
+def text_width(text: str, size: float) -> float:
+    return sum(HELVETICA.get(ch, 500) for ch in text) * size / 1000.0
+
+
+def pdf_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def counter_label(number: int, total: int) -> str:
+    if lang == "en":
+        return f"Page {number} of {total}"
+    return f"Seite {number} von {total}"
+
+
+def strip_link_annotations(page: pikepdf.Page) -> None:
+    annots = page.obj.get("/Annots", None)
+    if annots is None:
+        return
+    kept = pikepdf.Array()
+    for annot in annots:
+        if annot.get("/Subtype") == pikepdf.Name.Link:
+            continue
+        kept.append(annot)
+    if len(kept):
+        page.obj["/Annots"] = kept
+    else:
+        del page.obj["/Annots"]
+
+
+def stamp_counter(page: pikepdf.Page, text: str) -> None:
+    """Draw an upright footer. pikepdf places the overlay in the visual page box."""
+    box = page.trimbox
+    llx, lly, urx, ury = (float(v) for v in box)
+    width, height = urx - llx, ury - lly
+    if width < 40 or height < 40:
+        return
+    size = 8
+    stamp_pdf = pikepdf.Pdf.new()
+    stamp = stamp_pdf.add_blank_page(page_size=(width, height))
+    font = stamp_pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica,
+        )
+    )
+    stamp.add_resource(font, pikepdf.Name.Font, pikepdf.Name("/F1"))
+    x = max(8.0, (width - text_width(text, size)) / 2.0)
+    y = 16.0
+    stream = (
+        f"BT /F1 {size} Tf 0.35 0.35 0.35 rg {x:.2f} {y:.2f} Td ({pdf_escape(text)}) Tj ET\n"
+    ).encode()
+    stamp.contents_add(stream)
+    # Fit the stamp onto this page's trim box. Passing the box object itself
+    # fails: pikepdf wants a Rectangle, and trimbox is an Array.
+    page.add_overlay(stamp)
+
+
+pdf = pikepdf.open(out_path)
+total = len(pdf.pages)
+for index, page in enumerate(pdf.pages, start=1):
+    if no_links:
+        strip_link_annotations(page)
+    if page_counter:
+        stamp_counter(page, counter_label(index, total))
+
+tmp_path = out_path + ".finishing"
+pdf.save(tmp_path)
+pdf.close()
+os.replace(tmp_path, out_path)
+PY
+fi
 
 if (( KEEP_PARTS )); then
   KEEP_DIR="$(dirname "${OUT_FILE}")/$(basename "${OUT_FILE}" .pdf)_parts"
