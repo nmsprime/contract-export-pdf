@@ -390,10 +390,15 @@ export_page_pdf() {
       > "${meta_json_file}"
   fi
 
-  python3 - "${meta_json_file}" "${WORKDIR}" "${page_id}" "${CONTRACT_TYPE}" "${NO_HW_SUPPORT}" "${CONTRACT_LANG}" <<'PY' > "${WORKDIR}/decision.${page_id}.env"
+  local is_export_root=0
+  if [[ "${tree_page_id}" == "${PAGE_ID}" ]]; then
+    is_export_root=1
+  fi
+
+  python3 - "${meta_json_file}" "${WORKDIR}" "${page_id}" "${CONTRACT_TYPE}" "${NO_HW_SUPPORT}" "${CONTRACT_LANG}" "${is_export_root}" <<'PY' > "${WORKDIR}/decision.${page_id}.env"
 import json, re, sys
 from pathlib import Path
-from html import unescape
+from html import escape, unescape
 
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 workdir = Path(sys.argv[2])
@@ -411,6 +416,83 @@ def text_only(html: str) -> str:
     html = re.sub(r"(?is)<[^>]+>", " ", html)
     html = unescape(html)
     return re.sub(r"\s+", " ", html).strip()
+
+
+def _element_span(html: str, start: int, tag: str) -> tuple[str, int]:
+    """Inner HTML of the element that opened at start, and the index after it."""
+    depth = 1
+    i = start
+    open_re = re.compile(rf"(?i)<{tag}\b[^>]*>")
+    close_re = re.compile(rf"(?i)</{tag}\s*>")
+    while i < len(html) and depth:
+        next_open = open_re.search(html, i)
+        next_close = close_re.search(html, i)
+        if not next_close:
+            return html[start:], len(html)
+        if next_open and next_open.start() < next_close.start():
+            depth += 1
+            i = next_open.end()
+            continue
+        depth -= 1
+        if depth == 0:
+            return html[start:next_close.start()], next_close.end()
+        i = next_close.end()
+    return html[start:], len(html)
+
+
+def _visible_text(fragment: str) -> str:
+    return unescape(re.sub(r"\s+", " ", re.sub(r"(?is)<[^>]+>", " ", fragment))).strip()
+
+
+def _starts_with_anlage(text: str) -> bool:
+    return bool(re.match(r"(?i)(?:anlage|annex)\b", text))
+
+
+def first_content_block(html: str) -> tuple[str, int, int] | None:
+    """Tag and inner span of the first non-empty block, skipping blank wrappers."""
+    i = 0
+    while i < len(html):
+        while i < len(html) and html[i].isspace():
+            i += 1
+        if i >= len(html):
+            return None
+        if html.startswith("<!--", i):
+            end = html.find("-->", i + 4)
+            i = len(html) if end < 0 else end + 3
+            continue
+        match = re.match(r"(?is)<([a-z0-9]+)\b([^>]*)>", html[i:])
+        if not match:
+            return None
+        tag = match.group(1).lower()
+        attrs = match.group(2)
+        after_open = i + match.end()
+        if tag in {"br", "hr", "img", "meta", "link"} or attrs.rstrip().endswith("/"):
+            i = after_open
+            continue
+        if tag not in {"div", "section", "span", "p", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            return None
+        inner, after = _element_span(html, after_open, tag)
+        if not _visible_text(inner):
+            i = after
+            continue
+        return tag, after_open, after_open + len(inner)
+    return None
+
+
+def body_opens_with_h1(html: str) -> bool:
+    found = first_content_block(html)
+    return bool(found and found[0] == "h1")
+
+
+def prefix_opening_h1(html: str, word: str) -> str:
+    """Put word in front of the opening h1 unless it already starts with Anlage/Annex."""
+    found = first_content_block(html)
+    if not found or found[0] != "h1":
+        return html
+    _, inner_start, inner_end = found
+    if _starts_with_anlage(_visible_text(html[inner_start:inner_end])):
+        return html
+    return html[:inner_start] + escape(word) + " " + html[inner_start:]
 
 
 def storage_link_labels(storage_html: str) -> list[str]:
@@ -772,10 +854,24 @@ else:
     contract_type = sys.argv[4].strip() if len(sys.argv) > 4 else ""
     no_hw = (sys.argv[5].strip() if len(sys.argv) > 5 else "0") in ("1", "true", "yes")
     contract_lang = sys.argv[6].strip() if len(sys.argv) > 6 else "de"
+    is_root = (sys.argv[7].strip() if len(sys.argv) > 7 else "0") == "1"
     body, filtered_sections = filter_contract_sections(body, contract_type, no_hw, contract_lang)
+    # Wiki titles such as "EULA german" are filenames and citations. If the
+    # page already opens with a heading, that heading is the printed title.
+    # Every page except the export root is marked Anlage / Annex.
+    anlage_word = "Annex" if contract_lang == "en" else "Anlage"
+    if body_opens_with_h1(body):
+        if not is_root:
+            body = prefix_opening_h1(body, anlage_word)
+        printed_title = ""
+    else:
+        label = title
+        if not is_root and not _starts_with_anlage(title):
+            label = f"{anlage_word} {title}"
+        printed_title = f"<h1>{escape(label)}</h1>\n"
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8">
-<title>{title}</title>
+<title>{escape(title)}</title>
 <style>
   @page {{ size: A4; margin: 14mm; }}
   body {{ font-family: DejaVu Sans, Arial, Helvetica, sans-serif; margin: 0; line-height: 1.4; font-size: 9pt; color: #111; }}
@@ -806,8 +902,7 @@ else:
   .confluence-information-macro-warning {{ border-left-color: #d04437; background: #fdf4f3; }}
 </style>
 </head><body>
-<h1>{title}</h1>
-{body}
+{printed_title}{body}
 </body></html>
 """
     html_path.write_text(html, encoding="utf-8")
@@ -850,9 +945,10 @@ import sys
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 title = data.get("title") or "page"
 body = data.get("body", {}).get("view", {}).get("value") or "<p>(empty)</p>"
+heading = "" if body.lstrip().lower().startswith("<h1") else f"<h1>{title}</h1>"
 Path(sys.argv[2]).write_text(
     f"<!doctype html><html><head><meta charset=utf-8><title>{title}</title></head>"
-    f"<body><h1>{title}</h1>{body}</body></html>",
+    f"<body>{heading}{body}</body></html>",
     encoding="utf-8",
 )
 PY
